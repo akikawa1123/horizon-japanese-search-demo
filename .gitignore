@@ -1,2 +1,3 @@
 # ローカル専用ファイル (push しない)
 00_reset.sql
+05_ai_search.sql

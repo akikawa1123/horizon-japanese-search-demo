@@ -63,7 +63,7 @@ SELECT
     LEFT(c.chunk_text, 120)         AS chunk_preview
 FROM jp_article_embedding_pipeline_output c
 JOIN japanese_articles a ON a.id = c.doc_id
-WHERE c.chunk_text operator(pgfts.@@?) '返品 送料'::text   -- ← キーワードを変えて試してください
+WHERE c.chunk_text operator(pgfts.@@?) '未使用 返品'::text   -- ← キーワードを変えて試してください
 ORDER BY bm25_score DESC
 LIMIT 5;
 

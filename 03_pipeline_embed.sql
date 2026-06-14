@@ -7,7 +7,12 @@
 --   https://learn.microsoft.com/ja-jp/azure/horizondb/ai/ai-pipelines
 --
 -- ai.create_pipeline() でチャンク分割 → 埋め込み生成を一括処理します。
--- on_change トリガーにより、テーブルへの新規 INSERT/UPDATE 時に自動実行されます。
+-- trigger => 'manual' のため、データ投入後に TRUNCATE + ai.backfill() で
+-- 全件を 1 つの run でまとめて処理します。
+--   ※ doc_id は run 内の連番で振られるため、on_change で 1 件ずつ処理すると
+--     run ごとに doc_id が 1 から振り直され、ソース id と一致しなくなります。
+--     全件を 1 run で処理すれば doc_id 1..N がソース id と一致し、
+--     04 の検索 SQL (a.id = c.doc_id) が正しく動作します。
 -- =============================================================================
 
 SET search_path = public, pgfts, "$user";
@@ -81,8 +86,11 @@ SELECT ai.create_pipeline(
             dimensions => 1536
         )
     ],
-    -- on_change: japanese_articles への INSERT/UPDATE で自動実行
-    trigger => 'on_change',
+    -- manual: ai.run() / ai.backfill() を明示的に呼んだときのみ実行。
+    --   on_change だと 1 件ずつ別の run で処理され、doc_id が run 内連番のため
+    --   毎回 1 から振り直されてソース id と一致しなくなる (検索の JOIN が壊れる)。
+    --   そのため全件を 1 run で処理する manual + backfill 運用にする。
+    trigger => 'manual',
     -- sink: 出力先テーブルを明示的に指定 (必須)
     sink    => ai.table_sink('jp_article_embedding_pipeline_output')
 );
@@ -93,9 +101,12 @@ SELECT ai.create_pipeline(
 SELECT ai.explain('jp_article_embedding_pipeline');
 
 -- =============================================================================
--- STEP 4: パイプラインの実行 (初回・全件処理)
+-- STEP 4: パイプラインの実行 (全件処理)
+-- backfill は全行を最初から 1 つの run で処理するため、ソースを id 順に読み
+-- doc_id が 1..N (= ソース id) と一致する。事前に TRUNCATE で空にしておくこと。
 -- =============================================================================
-SELECT ai.run('jp_article_embedding_pipeline');
+TRUNCATE jp_article_embedding_pipeline_output;
+SELECT ai.backfill('jp_article_embedding_pipeline');
 
 -- =============================================================================
 -- STEP 5: 実行状況の確認
@@ -116,14 +127,20 @@ LIMIT 5;
 -- =============================================================================
 -- STEP 6: 出力テーブルの確認
 -- =============================================================================
-SELECT COUNT(*) AS total_chunks FROM jp_article_embedding_pipeline_output;
+-- 注意: COUNT(*) は fts インデックス (idx_jp_chunks_fts) の index-only scan が
+--       選ばれると 0 を返すことがある (カスタム AM が全件スキャン非対応のため)。
+--       実列を数える COUNT(doc_id) を使うと順スキャンになり正しい件数が出る。
+SELECT COUNT(doc_id) AS total_chunks FROM jp_article_embedding_pipeline_output;
 
 SELECT doc_id, chunk_index, LEFT(chunk_text, 80) AS chunk_preview
 FROM jp_article_embedding_pipeline_output
 ORDER BY doc_id, chunk_index;
 
 -- =============================================================================
--- STEP 7: on_change トリガー確認 (新規レコード追加テスト)
+-- STEP 7: 新規レコード追加 → 全件再処理
+-- manual トリガーのため自動実行されない。新規記事を追加したら、
+-- TRUNCATE + ai.backfill() で全件を 1 run で処理し直す
+-- (doc_id をソース id と一致させたまま保つため)。
 -- =============================================================================
 INSERT INTO japanese_articles (title, content, category, tags) VALUES (
     'エアコンの節電方法',
@@ -132,8 +149,18 @@ INSERT INTO japanese_articles (title, content, category, tags) VALUES (
     ARRAY['エアコン', '節電', '電気代']
 );
 
--- 少し待ってからチャンク数が増えていることを確認
-SELECT COUNT(*) AS total_chunks FROM jp_article_embedding_pipeline_output;
+-- 全件再処理 (doc_id 1..N がソース id と一致する)
+TRUNCATE jp_article_embedding_pipeline_output;
+SELECT ai.backfill('jp_article_embedding_pipeline');
+
+-- チャンク数が 11 になっていることを確認
+SELECT COUNT(doc_id) AS total_chunks FROM jp_article_embedding_pipeline_output;
+
+-- doc_id とソース id の対応を確認 (全行が正しく紐付いているか)
+SELECT c.doc_id, a.id AS source_id, a.title
+FROM jp_article_embedding_pipeline_output c
+JOIN japanese_articles a ON a.id = c.doc_id
+ORDER BY c.doc_id;
 
 -- =============================================================================
 -- STEP 8: 全件再処理 (参考)
